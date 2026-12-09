@@ -17,4 +17,5 @@ public sealed record EndOfDayReportQuery(
     bool GroupSameProducts = false,
     string? ProductSearch = null,
     string? ProductType = null,
-    Guid? ProductGroupId = null);
+    Guid? ProductGroupId = null,
+    string ViewMode = "table");

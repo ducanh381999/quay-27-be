@@ -28,6 +28,66 @@ public interface ISalesInvoiceRepository
             DateTime toUtc,
             CancellationToken cancellationToken = default);
 
+    Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByTimeAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByProfitAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByInvoiceDiscountAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByReturnsAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByStaffAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<ProductsReportRowApiDto>> AggregateProductsBySaleAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<CustomersReportRowApiDto>> AggregateCustomersBySaleAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<CustomersReportRowApiDto>> AggregateCustomersByProfitAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<CustomersReportRowApiDto>> AggregateCustomersByDebtAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<CustomersReportRowApiDto>> AggregateCustomersByGoodsAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default);
+
     Task<string> GenerateNextCodeAsync(CancellationToken cancellationToken = default);
 
     Task AddAsync(SalesInvoice entity, CancellationToken cancellationToken = default);

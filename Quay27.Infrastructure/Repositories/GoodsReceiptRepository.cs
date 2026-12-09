@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Quay27.Application.Purchasing;
+using Quay27.Application.Reports;
 using Quay27.Application.Repositories;
 using Quay27.Domain.Entities;
 using Quay27.Infrastructure.Persistence;
@@ -116,5 +117,85 @@ public class GoodsReceiptRepository : IGoodsReceiptRepository
                 e.Status,
                 e.Amount))
             .ToListAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<SuppliersReportRowApiDto>> AggregatePurchaseBySupplierAsync(
+        DateTime fromUtc,
+        DateTime toUtc,
+        string? supplierSearch,
+        CancellationToken cancellationToken = default)
+    {
+        var receiptsQ = _db.GoodsReceipts.AsNoTracking()
+            .Where(x => !x.IsDeleted
+                        && x.Status != "draft"
+                        && x.Status != "cancelled"
+                        && x.ReceiptDate >= fromUtc
+                        && x.ReceiptDate <= toUtc
+                        && x.SupplierId != null);
+
+        var returnsQ = _db.ReturnReceipts.AsNoTracking()
+            .Where(x => !x.IsDeleted
+                        && x.Status != "draft"
+                        && x.Status != "cancelled"
+                        && x.ReturnDate >= fromUtc
+                        && x.ReturnDate <= toUtc
+                        && x.SupplierId != null);
+
+        if (!string.IsNullOrWhiteSpace(supplierSearch))
+        {
+            var s = supplierSearch.Trim();
+            receiptsQ = receiptsQ.Where(x =>
+                x.Supplier != null && (x.Supplier.Code.Contains(s) || x.Supplier.Name.Contains(s)));
+            returnsQ = returnsQ.Where(x =>
+                x.Supplier != null && (x.Supplier.Code.Contains(s) || x.Supplier.Name.Contains(s)));
+        }
+
+        var purchases = await receiptsQ
+            .Select(x => new
+            {
+                SupplierId = x.SupplierId!.Value,
+                Code = x.Supplier!.Code,
+                Name = x.Supplier!.Name,
+                Value = x.Total,
+            })
+            .ToListAsync(cancellationToken);
+
+        var returns = await returnsQ
+            .Select(x => new
+            {
+                SupplierId = x.SupplierId!.Value,
+                Code = x.Supplier!.Code,
+                Name = x.Supplier!.Name,
+                Value = x.Total,
+            })
+            .ToListAsync(cancellationToken);
+
+        var purchaseBySupplier = purchases
+            .GroupBy(x => x.SupplierId)
+            .ToDictionary(g => g.Key, g => (Code: g.First().Code, Name: g.First().Name, Value: g.Sum(x => x.Value)));
+
+        var returnBySupplier = returns
+            .GroupBy(x => x.SupplierId)
+            .ToDictionary(g => g.Key, g => (Code: g.First().Code, Name: g.First().Name, Value: g.Sum(x => x.Value)));
+
+        return purchaseBySupplier.Keys.Union(returnBySupplier.Keys)
+            .Select(id =>
+            {
+                purchaseBySupplier.TryGetValue(id, out var buy);
+                returnBySupplier.TryGetValue(id, out var ret);
+                var code = !string.IsNullOrWhiteSpace(buy.Code) ? buy.Code : ret.Code;
+                var name = !string.IsNullOrWhiteSpace(buy.Name) ? buy.Name : ret.Name;
+                return new SuppliersReportRowApiDto
+                {
+                    Code = code ?? "",
+                    Name = name ?? "",
+                    PurchaseValue = buy.Value,
+                    ReturnValue = ret.Value,
+                    NetValue = buy.Value - ret.Value,
+                };
+            })
+            .OrderByDescending(x => x.NetValue)
+            .ThenBy(x => x.Code)
+            .ToList();
     }
 }

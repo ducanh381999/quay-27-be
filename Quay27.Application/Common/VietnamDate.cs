@@ -10,7 +10,16 @@ public static class VietnamDate
         return DateOnly.FromDateTime(local);
     }
 
-    private static TimeZoneInfo GetVietnamTimeZone()
+    public static DateOnly ToVietnamDate(DateTime utcOrUnspecified)
+    {
+        var utc = utcOrUnspecified.Kind == DateTimeKind.Utc
+            ? utcOrUnspecified
+            : DateTime.SpecifyKind(utcOrUnspecified, DateTimeKind.Utc);
+        var local = TimeZoneInfo.ConvertTimeFromUtc(utc, GetVietnamTimeZone());
+        return DateOnly.FromDateTime(local);
+    }
+
+    public static TimeZoneInfo GetVietnamTimeZone()
     {
         foreach (var id in new[] { "Asia/Ho_Chi_Minh", "SE Asia Standard Time" })
         {
