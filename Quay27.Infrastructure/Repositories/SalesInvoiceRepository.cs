@@ -1,4 +1,7 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using Quay27.Application.Common;
+using Quay27.Application.CustomerProfiles;
 using Quay27.Application.Orders;
 using Quay27.Application.Products;
 using Quay27.Application.Reports;
@@ -117,6 +120,7 @@ public sealed class SalesInvoiceRepository : ISalesInvoiceRepository
             from seller in sellers.DefaultIfEmpty()
             select new EndOfDaySalesRowDto
             {
+                Id = x.Id,
                 Code = x.Code,
                 CreatedAtUtc = x.CreatedAtUtc,
                 CustomerName = x.CustomerName,
@@ -569,5 +573,695 @@ public sealed class SalesInvoiceRepository : ISalesInvoiceRepository
             return $"{prefix}000001";
 
         return $"{prefix}{(number + 1).ToString().PadLeft(6, '0')}";
+    }
+
+    public async Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByTimeAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking().Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var invoices = await (
+            from x in invoiceQ
+            join seller in _db.Users.AsNoTracking() on x.SellerUserId equals seller.Id into sellers
+            from seller in sellers.DefaultIfEmpty()
+            orderby x.CreatedAtUtc
+            select new SalesByTimeInvoiceSnapshot
+            {
+                Id = x.Id,
+                Code = x.Code,
+                CreatedAtUtc = x.CreatedAtUtc,
+                CustomerName = x.CustomerName,
+                SellerDisplayName = seller == null
+                    ? null
+                    : (string.IsNullOrWhiteSpace(seller.FullName) ? seller.Username : seller.FullName),
+                SubtotalAmount = x.SubtotalAmount,
+                DiscountAmount = x.DiscountAmount,
+            }).ToListAsync(cancellationToken);
+
+        var returnQ = ApplyReturnFilters(
+            _db.SalesReturns.AsNoTracking()
+                .Where(x => x.Status == "returned" && x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var returns = await returnQ
+            .Select(x => new SalesByTimeReturnSnapshot
+            {
+                CreatedAtUtc = x.CreatedAtUtc,
+                ReturnSubtotalAmount = x.ReturnSubtotalAmount,
+            })
+            .ToListAsync(cancellationToken);
+
+        return SalesByTimeGridBuilder.Build(invoices, returns);
+    }
+
+    public async Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByProfitAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking().Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var invoiceHeaders = await (
+            from x in invoiceQ
+            join seller in _db.Users.AsNoTracking() on x.SellerUserId equals seller.Id into sellers
+            from seller in sellers.DefaultIfEmpty()
+            orderby x.CreatedAtUtc
+            select new
+            {
+                x.Id,
+                x.Code,
+                x.CreatedAtUtc,
+                x.CustomerName,
+                SellerDisplayName = seller == null
+                    ? null
+                    : (string.IsNullOrWhiteSpace(seller.FullName) ? seller.Username : seller.FullName),
+                x.SubtotalAmount,
+                x.DiscountAmount,
+            }).ToListAsync(cancellationToken);
+
+        if (invoiceHeaders.Count == 0)
+            return [];
+
+        var invoiceIds = invoiceHeaders.Select(x => x.Id).ToList();
+
+        var costByInvoice = await (
+            from item in _db.SalesInvoiceItems.AsNoTracking()
+            where invoiceIds.Contains(item.SalesInvoiceId)
+            join product in _db.Products.AsNoTracking() on item.ProductId equals product.Id into products
+            from product in products.DefaultIfEmpty()
+            group new { item.Quantity, CostPrice = product == null ? 0m : product.CostPrice }
+                by item.SalesInvoiceId
+            into g
+            select new
+            {
+                InvoiceId = g.Key,
+                TotalCostAmount = g.Sum(x => x.Quantity * x.CostPrice),
+            }).ToDictionaryAsync(x => x.InvoiceId, x => x.TotalCostAmount, cancellationToken);
+
+        var snapshots = invoiceHeaders.Select(x => new SalesByProfitInvoiceSnapshot
+        {
+            Id = x.Id,
+            Code = x.Code,
+            CreatedAtUtc = x.CreatedAtUtc,
+            CustomerName = x.CustomerName,
+            SellerDisplayName = x.SellerDisplayName,
+            SubtotalAmount = x.SubtotalAmount,
+            DiscountAmount = x.DiscountAmount,
+            TotalCostAmount = costByInvoice.TryGetValue(x.Id, out var cost) ? cost : 0m,
+        }).ToList();
+
+        return SalesByProfitGridBuilder.Build(snapshots);
+    }
+
+    public async Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByInvoiceDiscountAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking()
+                .Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc && x.DiscountAmount > 0m),
+            query);
+
+        var invoices = await (
+            from x in invoiceQ
+            join seller in _db.Users.AsNoTracking() on x.SellerUserId equals seller.Id into sellers
+            from seller in sellers.DefaultIfEmpty()
+            orderby x.CreatedAtUtc
+            select new SalesByTimeInvoiceSnapshot
+            {
+                Id = x.Id,
+                Code = x.Code,
+                CreatedAtUtc = x.CreatedAtUtc,
+                CustomerName = x.CustomerName,
+                SellerDisplayName = seller == null
+                    ? null
+                    : (string.IsNullOrWhiteSpace(seller.FullName) ? seller.Username : seller.FullName),
+                SubtotalAmount = x.SubtotalAmount,
+                DiscountAmount = x.DiscountAmount,
+            }).ToListAsync(cancellationToken);
+
+        return SalesByInvoiceDiscountGridBuilder.Build(invoices);
+    }
+
+    public async Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByReturnsAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var returnQ = ApplyReturnFilters(
+            _db.SalesReturns.AsNoTracking()
+                .Where(x => x.Status == "returned" && x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var returns = await returnQ
+            .OrderBy(x => x.CreatedAtUtc)
+            .Select(x => new SalesByReturnsReturnSnapshot
+            {
+                Id = x.Id,
+                Code = x.Code,
+                CreatedAtUtc = x.CreatedAtUtc,
+                CustomerName = x.CustomerName,
+                ReturnSubtotalAmount = x.ReturnSubtotalAmount,
+            })
+            .ToListAsync(cancellationToken);
+
+        return SalesByReturnsGridBuilder.Build(returns);
+    }
+
+    public async Task<IReadOnlyList<SalesReportRowApiDto>> AggregateSalesByStaffAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking().Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var invoices = await (
+            from x in invoiceQ
+            join seller in _db.Users.AsNoTracking() on x.SellerUserId equals seller.Id into sellers
+            from seller in sellers.DefaultIfEmpty()
+            orderby x.CreatedAtUtc
+            select new SalesByStaffInvoiceSnapshot
+            {
+                Id = x.Id,
+                Code = x.Code,
+                CreatedAtUtc = x.CreatedAtUtc,
+                CustomerName = x.CustomerName,
+                SellerUserId = x.SellerUserId,
+                SellerDisplayName = seller == null
+                    ? string.Empty
+                    : (string.IsNullOrWhiteSpace(seller.FullName) ? seller.Username : seller.FullName) ?? string.Empty,
+                SubtotalAmount = x.SubtotalAmount,
+            }).ToListAsync(cancellationToken);
+
+        var returnQ = ApplyReturnFilters(
+            _db.SalesReturns.AsNoTracking()
+                .Where(x => x.Status == "returned" && x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var returns = await (
+            from x in returnQ
+            join seller in _db.Users.AsNoTracking() on x.SellerUserId equals seller.Id into sellers
+            from seller in sellers.DefaultIfEmpty()
+            select new SalesByStaffReturnSnapshot
+            {
+                CreatedAtUtc = x.CreatedAtUtc,
+                SellerUserId = x.SellerUserId,
+                SellerDisplayName = seller == null
+                    ? string.Empty
+                    : (string.IsNullOrWhiteSpace(seller.FullName) ? seller.Username : seller.FullName) ?? string.Empty,
+                ReturnSubtotalAmount = x.ReturnSubtotalAmount,
+            }).ToListAsync(cancellationToken);
+
+        return SalesByStaffGridBuilder.Build(invoices, returns);
+    }
+
+    public async Task<IReadOnlyList<ProductsReportRowApiDto>> AggregateProductsBySaleAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking().Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var salesLines = await (
+            from item in _db.SalesInvoiceItems.AsNoTracking()
+            join inv in invoiceQ on item.SalesInvoiceId equals inv.Id
+            select new { item.ProductId, item.ProductCode, item.ProductName, item.Quantity, item.LineTotal }
+        ).ToListAsync(cancellationToken);
+
+        var returnQ = ApplyReturnFilters(
+            _db.SalesReturns.AsNoTracking()
+                .Where(x => x.Status == "returned" && x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var returnLines = await (
+            from item in _db.SalesReturnItems.AsNoTracking()
+            join ret in returnQ on item.SalesReturnId equals ret.Id
+            select new { item.ProductId, item.ProductCode, item.ProductName, item.Quantity, item.LineTotal }
+        ).ToListAsync(cancellationToken);
+
+        var returnsByProduct = returnLines
+            .GroupBy(x => x.ProductId)
+            .ToDictionary(g => g.Key, g => (Qty: g.Sum(x => x.Quantity), Value: g.Sum(x => x.LineTotal), Code: g.First().ProductCode, Name: g.First().ProductName));
+
+        var salesByProduct = salesLines
+            .GroupBy(x => x.ProductId)
+            .ToDictionary(g => g.Key, g => (Qty: g.Sum(x => x.Quantity), Value: g.Sum(x => x.LineTotal), Code: g.First().ProductCode, Name: g.First().ProductName));
+
+        return salesByProduct.Keys.Union(returnsByProduct.Keys)
+            .Select(id =>
+            {
+                salesByProduct.TryGetValue(id, out var sale);
+                returnsByProduct.TryGetValue(id, out var ret);
+                var code = !string.IsNullOrWhiteSpace(sale.Code) ? sale.Code : ret.Code;
+                var name = !string.IsNullOrWhiteSpace(sale.Name) ? sale.Name : ret.Name;
+                return new ProductsReportRowApiDto
+                {
+                    Code = code ?? "",
+                    Name = name ?? "",
+                    QtySold = sale.Qty,
+                    QtyReturned = ret.Qty,
+                    Revenue = sale.Value,
+                    ReturnValue = ret.Value,
+                    NetRevenue = sale.Value - ret.Value,
+                };
+            })
+            .OrderByDescending(x => x.NetRevenue)
+            .ThenBy(x => x.Code)
+            .ToList();
+    }
+
+    public async Task<IReadOnlyList<CustomersReportRowApiDto>> AggregateCustomersBySaleAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking().Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var invoices = await (
+            from x in invoiceQ
+            join seller in _db.Users.AsNoTracking() on x.SellerUserId equals seller.Id into sellers
+            from seller in sellers.DefaultIfEmpty()
+            orderby x.CreatedAtUtc
+            select new CustomersBySaleInvoiceSnapshot
+            {
+                Id = x.Id,
+                Code = x.Code,
+                CreatedAtUtc = x.CreatedAtUtc,
+                CustomerCode = x.CustomerCode ?? "",
+                CustomerName = string.IsNullOrWhiteSpace(x.CustomerName) ? "Khách lẻ" : x.CustomerName,
+                SellerDisplayName = seller == null
+                    ? null
+                    : (string.IsNullOrWhiteSpace(seller.FullName) ? seller.Username : seller.FullName),
+                Quantity = x.Items.Sum(i => i.Quantity),
+                SubtotalAmount = x.SubtotalAmount,
+                DiscountAmount = x.DiscountAmount,
+            }).ToListAsync(cancellationToken);
+
+        var returnQ = ApplyReturnFilters(
+            _db.SalesReturns.AsNoTracking()
+                .Where(x => x.Status == "returned" && x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var returns = await returnQ
+            .Select(x => new CustomersBySaleReturnSnapshot
+            {
+                CustomerCode = x.CustomerCode ?? "",
+                CustomerName = string.IsNullOrWhiteSpace(x.CustomerName) ? "Khách lẻ" : x.CustomerName!,
+                ReturnSubtotalAmount = x.ReturnSubtotalAmount,
+            })
+            .ToListAsync(cancellationToken);
+
+        return CustomersBySaleGridBuilder.Build(invoices, returns);
+    }
+
+    public async Task<IReadOnlyList<CustomersReportRowApiDto>> AggregateCustomersByProfitAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking().Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var invoiceHeaders = await (
+            from x in invoiceQ
+            join seller in _db.Users.AsNoTracking() on x.SellerUserId equals seller.Id into sellers
+            from seller in sellers.DefaultIfEmpty()
+            orderby x.CreatedAtUtc
+            select new
+            {
+                x.Id,
+                x.Code,
+                x.CreatedAtUtc,
+                CustomerCode = x.CustomerCode ?? "",
+                CustomerName = string.IsNullOrWhiteSpace(x.CustomerName) ? "Khách lẻ" : x.CustomerName,
+                SellerDisplayName = seller == null
+                    ? null
+                    : (string.IsNullOrWhiteSpace(seller.FullName) ? seller.Username : seller.FullName),
+                Quantity = x.Items.Sum(i => i.Quantity),
+                x.SubtotalAmount,
+                x.DiscountAmount,
+            }).ToListAsync(cancellationToken);
+
+        var costByInvoice = new Dictionary<Guid, decimal>();
+        if (invoiceHeaders.Count > 0)
+        {
+            var invoiceIds = invoiceHeaders.Select(x => x.Id).ToList();
+            costByInvoice = await (
+                from item in _db.SalesInvoiceItems.AsNoTracking()
+                where invoiceIds.Contains(item.SalesInvoiceId)
+                join product in _db.Products.AsNoTracking() on item.ProductId equals product.Id into products
+                from product in products.DefaultIfEmpty()
+                group new { item.Quantity, CostPrice = product == null ? 0m : product.CostPrice }
+                    by item.SalesInvoiceId
+                into g
+                select new
+                {
+                    InvoiceId = g.Key,
+                    TotalCostAmount = g.Sum(x => x.Quantity * x.CostPrice),
+                }).ToDictionaryAsync(x => x.InvoiceId, x => x.TotalCostAmount, cancellationToken);
+        }
+
+        var invoices = invoiceHeaders.Select(x => new CustomersByProfitInvoiceSnapshot
+        {
+            Id = x.Id,
+            Code = x.Code,
+            CreatedAtUtc = x.CreatedAtUtc,
+            CustomerCode = x.CustomerCode,
+            CustomerName = x.CustomerName,
+            SellerDisplayName = x.SellerDisplayName,
+            Quantity = x.Quantity,
+            SubtotalAmount = x.SubtotalAmount,
+            DiscountAmount = x.DiscountAmount,
+            TotalCostAmount = costByInvoice.TryGetValue(x.Id, out var cost) ? cost : 0m,
+        }).ToList();
+
+        var returnQ = ApplyReturnFilters(
+            _db.SalesReturns.AsNoTracking()
+                .Where(x => x.Status == "returned" && x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var returns = await returnQ
+            .Select(x => new CustomersBySaleReturnSnapshot
+            {
+                CustomerCode = x.CustomerCode ?? "",
+                CustomerName = string.IsNullOrWhiteSpace(x.CustomerName) ? "Khách lẻ" : x.CustomerName!,
+                ReturnSubtotalAmount = x.ReturnSubtotalAmount,
+            })
+            .ToListAsync(cancellationToken);
+
+        return CustomersByProfitGridBuilder.Build(invoices, returns);
+    }
+
+    public async Task<IReadOnlyList<CustomersReportRowApiDto>> AggregateCustomersByDebtAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var movements = new List<CustomersByDebtMovementSnapshot>();
+
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking()
+                .Where(x => x.Status != "cancelled" && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var invoices = await invoiceQ
+            .Select(x => new
+            {
+                x.Id,
+                x.Code,
+                x.CreatedAtUtc,
+                CustomerCode = x.CustomerCode ?? "",
+                CustomerName = string.IsNullOrWhiteSpace(x.CustomerName) ? "Khách lẻ" : x.CustomerName!,
+                Unpaid = x.SubtotalAmount - x.DiscountAmount - x.PaidAmount,
+            })
+            .ToListAsync(cancellationToken);
+
+        foreach (var x in invoices)
+        {
+            if (x.Unpaid == 0m) continue;
+            movements.Add(new CustomersByDebtMovementSnapshot
+            {
+                Id = x.Id,
+                Code = x.Code,
+                OccurredAtUtc = x.CreatedAtUtc,
+                CustomerCode = x.CustomerCode,
+                CustomerName = x.CustomerName,
+                SourceKind = "invoice",
+                DebtImpact = x.Unpaid,
+            });
+        }
+
+        var returnQ = ApplyReturnFilters(
+            _db.SalesReturns.AsNoTracking()
+                .Where(x => x.Status == "returned" && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var returns = await returnQ
+            .Select(x => new
+            {
+                x.Id,
+                x.Code,
+                x.CreatedAtUtc,
+                CustomerCode = x.CustomerCode ?? "",
+                CustomerName = string.IsNullOrWhiteSpace(x.CustomerName) ? "Khách lẻ" : x.CustomerName!,
+                x.RefundDueAmount,
+            })
+            .ToListAsync(cancellationToken);
+
+        foreach (var x in returns)
+        {
+            if (x.RefundDueAmount == 0m) continue;
+            movements.Add(new CustomersByDebtMovementSnapshot
+            {
+                Id = x.Id,
+                Code = x.Code,
+                OccurredAtUtc = x.CreatedAtUtc,
+                CustomerCode = x.CustomerCode,
+                CustomerName = x.CustomerName,
+                SourceKind = "return",
+                DebtImpact = -x.RefundDueAmount,
+            });
+        }
+
+        var profileQ = _db.CustomerProfiles.AsNoTracking().AsQueryable();
+        if (!string.IsNullOrWhiteSpace(query.CustomerSearch))
+        {
+            var s = query.CustomerSearch.Trim();
+            profileQ = profileQ.Where(p =>
+                p.CustomerCode.Contains(s) || p.CustomerName.Contains(s));
+        }
+
+        var txs = await (
+            from tx in _db.CustomerReceivableTransactions.AsNoTracking()
+            where tx.OccurredAtUtc <= toUtc
+            join profile in profileQ on tx.CustomerProfileId equals profile.Id
+            select new
+            {
+                tx.Id,
+                tx.Kind,
+                tx.OccurredAtUtc,
+                tx.Amount,
+                profile.CustomerCode,
+                CustomerName = string.IsNullOrWhiteSpace(profile.CustomerName) ? "Khách lẻ" : profile.CustomerName,
+            }).ToListAsync(cancellationToken);
+
+        foreach (var tx in txs)
+        {
+            decimal impact;
+            if (string.Equals(tx.Kind, CustomerReceivableTransactionKinds.Adjustment, StringComparison.OrdinalIgnoreCase))
+            {
+                if (tx.Amount == 0m) continue;
+                impact = tx.Amount; // positive = ghi nợ, negative = ghi có
+            }
+            else if (
+                string.Equals(tx.Kind, CustomerReceivableTransactionKinds.Payment, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tx.Kind, CustomerReceivableTransactionKinds.PaymentDiscount, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tx.Kind, CustomerReceivableTransactionKinds.QrPayment, StringComparison.OrdinalIgnoreCase))
+            {
+                if (tx.Amount == 0m) continue;
+                impact = -tx.Amount;
+            }
+            else
+            {
+                continue;
+            }
+
+            movements.Add(new CustomersByDebtMovementSnapshot
+            {
+                Id = tx.Id,
+                Code = null,
+                OccurredAtUtc = tx.OccurredAtUtc,
+                CustomerCode = tx.CustomerCode ?? "",
+                CustomerName = tx.CustomerName,
+                SourceKind = tx.Kind,
+                DebtImpact = impact,
+            });
+        }
+
+        return CustomersByDebtGridBuilder.Build(movements, fromUtc, toUtc);
+    }
+
+    public async Task<IReadOnlyList<CustomersReportRowApiDto>> AggregateCustomersByGoodsAsync(
+        EndOfDayReportQuery query,
+        DateTime fromUtc,
+        DateTime toUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var invoiceQ = ApplyInvoiceFilters(
+            _db.SalesInvoices.AsNoTracking()
+                .Where(x => x.Status != "cancelled" && x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var saleLinesQ =
+            from item in _db.SalesInvoiceItems.AsNoTracking()
+            join inv in invoiceQ on item.SalesInvoiceId equals inv.Id
+            join product in _db.Products.AsNoTracking() on item.ProductId equals product.Id into products
+            from product in products.DefaultIfEmpty()
+            select new
+            {
+                InvoiceId = inv.Id,
+                InvoiceCode = inv.Code,
+                InvoiceCreatedAtUtc = inv.CreatedAtUtc,
+                CustomerCode = inv.CustomerCode ?? "",
+                CustomerName = string.IsNullOrWhiteSpace(inv.CustomerName) ? "Khách lẻ" : inv.CustomerName!,
+                item.ProductId,
+                ProductCode = item.ProductCode,
+                ProductName = item.ProductName,
+                item.Quantity,
+                item.LineTotal,
+                ItemType = product == null ? null : product.ItemType,
+                GroupId = product == null ? (Guid?)null : product.GroupId,
+            };
+
+        if (!string.IsNullOrWhiteSpace(query.ProductSearch))
+        {
+            var ps = query.ProductSearch.Trim();
+            saleLinesQ = saleLinesQ.Where(x =>
+                x.ProductCode.Contains(ps) || x.ProductName.Contains(ps));
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.ProductType))
+        {
+            var pt = query.ProductType.Trim();
+            saleLinesQ = saleLinesQ.Where(x => x.ItemType == pt);
+        }
+
+        if (query.ProductGroupId.HasValue)
+            saleLinesQ = saleLinesQ.Where(x => x.GroupId == query.ProductGroupId.Value);
+
+        var saleList = await saleLinesQ.ToListAsync(cancellationToken);
+        var sales = saleList.Select(x => new CustomersByGoodsSaleLineSnapshot
+        {
+            InvoiceId = x.InvoiceId,
+            InvoiceCode = x.InvoiceCode,
+            InvoiceCreatedAtUtc = x.InvoiceCreatedAtUtc,
+            CustomerCode = x.CustomerCode,
+            CustomerName = x.CustomerName,
+            ProductId = x.ProductId,
+            ProductCode = x.ProductCode,
+            ProductName = x.ProductName,
+            Quantity = x.Quantity,
+            LineTotal = x.LineTotal,
+        }).ToList();
+
+        var returnQ = ApplyReturnFilters(
+            _db.SalesReturns.AsNoTracking()
+                .Where(x => x.Status == "returned" && x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc <= toUtc),
+            query);
+
+        var returnLinesQ =
+            from item in _db.SalesReturnItems.AsNoTracking()
+            join ret in returnQ on item.SalesReturnId equals ret.Id
+            join product in _db.Products.AsNoTracking() on item.ProductId equals product.Id into products
+            from product in products.DefaultIfEmpty()
+            select new
+            {
+                CustomerCode = ret.CustomerCode ?? "",
+                CustomerName = string.IsNullOrWhiteSpace(ret.CustomerName) ? "Khách lẻ" : ret.CustomerName!,
+                item.ProductId,
+                ProductCode = item.ProductCode,
+                ProductName = item.ProductName,
+                item.Quantity,
+                item.LineTotal,
+                ItemType = product == null ? null : product.ItemType,
+                GroupId = product == null ? (Guid?)null : product.GroupId,
+            };
+
+        if (!string.IsNullOrWhiteSpace(query.ProductSearch))
+        {
+            var ps = query.ProductSearch.Trim();
+            returnLinesQ = returnLinesQ.Where(x =>
+                x.ProductCode.Contains(ps) || x.ProductName.Contains(ps));
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.ProductType))
+        {
+            var pt = query.ProductType.Trim();
+            returnLinesQ = returnLinesQ.Where(x => x.ItemType == pt);
+        }
+
+        if (query.ProductGroupId.HasValue)
+            returnLinesQ = returnLinesQ.Where(x => x.GroupId == query.ProductGroupId.Value);
+
+        var returnList = await returnLinesQ.ToListAsync(cancellationToken);
+        var returns = returnList.Select(x => new CustomersByGoodsReturnLineSnapshot
+        {
+            CustomerCode = x.CustomerCode,
+            CustomerName = x.CustomerName,
+            ProductId = x.ProductId,
+            ProductCode = x.ProductCode,
+            ProductName = x.ProductName,
+            Quantity = x.Quantity,
+            LineTotal = x.LineTotal,
+        }).ToList();
+
+        return CustomersByGoodsGridBuilder.Build(sales, returns, query.GroupSameProducts);
+    }
+
+    private static IQueryable<SalesInvoice> ApplyInvoiceFilters(
+        IQueryable<SalesInvoice> q,
+        EndOfDayReportQuery query)
+    {
+        if (!string.IsNullOrWhiteSpace(query.CustomerSearch))
+        {
+            var s = query.CustomerSearch.Trim();
+            q = q.Where(x =>
+                (x.CustomerCode != null && x.CustomerCode.Contains(s)) ||
+                (x.CustomerName != null && x.CustomerName.Contains(s)) ||
+                x.Code.Contains(s));
+        }
+
+        if (query.SellerUserId.HasValue)
+            q = q.Where(x => x.SellerUserId == query.SellerUserId.Value);
+        if (query.CreatedByUserId.HasValue)
+            q = q.Where(x => x.CreatedByUserId == query.CreatedByUserId.Value);
+        if (!string.IsNullOrWhiteSpace(query.PaymentMethod))
+            q = q.Where(x => x.PaymentMethod == query.PaymentMethod.Trim());
+        if (query.SaleChannelId.HasValue)
+            q = q.Where(x => x.SaleChannelId == query.SaleChannelId.Value);
+        return q;
+    }
+
+    private static IQueryable<SalesReturn> ApplyReturnFilters(
+        IQueryable<SalesReturn> q,
+        EndOfDayReportQuery query)
+    {
+        if (!string.IsNullOrWhiteSpace(query.CustomerSearch))
+        {
+            var s = query.CustomerSearch.Trim();
+            q = q.Where(x =>
+                (x.CustomerCode != null && x.CustomerCode.Contains(s)) ||
+                (x.CustomerName != null && x.CustomerName.Contains(s)) ||
+                x.Code.Contains(s));
+        }
+
+        if (query.SellerUserId.HasValue)
+            q = q.Where(x => x.SellerUserId == query.SellerUserId.Value);
+        if (query.SaleChannelId.HasValue)
+            q = q.Where(x => x.SaleChannelId == query.SaleChannelId.Value);
+        return q;
     }
 }

@@ -9,7 +9,10 @@ public static class EndOfDayReportTimeRange
             var fromDate = ParseDate(query.CustomDateFrom) ?? DateTime.UtcNow.Date;
             var toDate = ParseDate(query.CustomDateTo) ?? fromDate;
             if (toDate < fromDate)
-                (fromDate, toDate) = (toDate, fromDate);
+            {
+                throw new InvalidOperationException(
+                    "Khoảng thời gian không hợp lệ: ngày bắt đầu phải nhỏ hơn hoặc bằng ngày kết thúc.");
+            }
 
             var fromUtc = DateTime.SpecifyKind(fromDate.Date, DateTimeKind.Utc);
             var toUtc = DateTime.SpecifyKind(toDate.Date.AddDays(1).AddTicks(-1), DateTimeKind.Utc);

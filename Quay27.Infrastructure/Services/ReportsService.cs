@@ -8,35 +8,26 @@ public sealed class ReportsService : IReportsService
 {
     private readonly ISalesInvoiceRepository _invoices;
     private readonly ICashbookRepository _cashbook;
-    private readonly ISalesInvoiceService _salesInvoices;
     private readonly IPurchaseOrderService _purchaseOrders;
-    private readonly IProductService _products;
-    private readonly ICustomerProfileService _customerProfiles;
-    private readonly ISupplierService _suppliers;
+    private readonly IGoodsReceiptRepository _goodsReceipts;
 
     public ReportsService(
         ISalesInvoiceRepository invoices,
         ICashbookRepository cashbook,
-        ISalesInvoiceService salesInvoices,
         IPurchaseOrderService purchaseOrders,
-        IProductService products,
-        ICustomerProfileService customerProfiles,
-        ISupplierService suppliers)
+        IGoodsReceiptRepository goodsReceipts)
     {
         _invoices = invoices;
         _cashbook = cashbook;
-        _salesInvoices = salesInvoices;
         _purchaseOrders = purchaseOrders;
-        _products = products;
-        _customerProfiles = customerProfiles;
-        _suppliers = suppliers;
+        _goodsReceipts = goodsReceipts;
     }
 
     public async Task<ReportDataDto<EndOfDayUnifiedRowApiDto>> GetEndOfDayDataAsync(
         EndOfDayReportQuery query,
         CancellationToken cancellationToken = default)
     {
-        ValidateEndOfDayConcern(query);
+        query = Prepare(ReportConcernCatalog.EndOfDay, query);
         var range = ReportQueryMapper.ResolveRange(query);
         var concern = query.Concern.Trim().ToLowerInvariant();
 
@@ -77,7 +68,7 @@ public sealed class ReportsService : IReportsService
                 title = "Báo cáo cuối ngày về bán hàng";
                 var sales = await _invoices.ListForEndOfDayReportAsync(
                     query, range.FromUtc, range.ToUtc, cancellationToken);
-                rows = sales.Select(MapSalesRow).ToList();
+                rows = EndOfDaySalesGridBuilder.Build(sales, vertical: !IsHorizontal(query.DisplayMode));
                 break;
         }
 
@@ -90,7 +81,7 @@ public sealed class ReportsService : IReportsService
 
     public Task<byte[]> ExportEndOfDayExcelAsync(EndOfDayReportQuery query, CancellationToken cancellationToken = default)
     {
-        ValidateEndOfDayConcern(query);
+        query = Prepare(ReportConcernCatalog.EndOfDay, query);
         var range = ReportQueryMapper.ResolveRange(query);
         return ExportEndOfDayExcelCoreAsync(query, range, cancellationToken);
     }
@@ -99,48 +90,167 @@ public sealed class ReportsService : IReportsService
         EndOfDayReportQuery query,
         CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Sales, query);
         var range = ReportQueryMapper.ResolveRange(query);
-        var listQuery = ReportQueryMapper.ToSalesInvoiceListQuery(query, range.FromUtc, range.ToUtc);
-        var items = await _salesInvoices.ListAsync(listQuery, cancellationToken);
+        var concern = query.Concern.Trim();
+
+        IReadOnlyList<SalesReportRowApiDto> rows;
+        string title;
+        if (string.Equals(concern, "profit", StringComparison.OrdinalIgnoreCase))
+        {
+            rows = await _invoices.AggregateSalesByProfitAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo lợi nhuận theo hóa đơn";
+        }
+        else if (string.Equals(concern, "invoiceDiscount", StringComparison.OrdinalIgnoreCase))
+        {
+            rows = await _invoices.AggregateSalesByInvoiceDiscountAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo tổng hợp giảm giá hóa đơn";
+        }
+        else if (string.Equals(concern, "returns", StringComparison.OrdinalIgnoreCase))
+        {
+            rows = await _invoices.AggregateSalesByReturnsAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo trả hàng theo hóa đơn";
+        }
+        else if (string.Equals(concern, "staff", StringComparison.OrdinalIgnoreCase))
+        {
+            rows = await _invoices.AggregateSalesByStaffAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo bán hàng theo nhân viên";
+        }
+        else
+        {
+            rows = await _invoices.AggregateSalesByTimeAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo bán hàng";
+        }
+
         return new ReportDataDto<SalesReportRowApiDto>
         {
-            Meta = BuildMeta("Báo cáo bán hàng", range.DateLabel, query.DisplayMode),
-            Rows = items.Select(x => new SalesReportRowApiDto
-            {
-                Code = x.Code,
-                CreatedAtUtc = x.CreatedAtUtc,
-                CustomerName = x.CustomerName,
-                SubtotalAmount = x.SubtotalAmount,
-                DiscountAmount = x.DiscountAmount,
-                PaidAmount = x.PaidAmount,
-            }).ToList(),
+            Meta = BuildMeta(title, range.DateLabel, query.DisplayMode),
+            Rows = rows,
         };
     }
 
     public async Task<byte[]> ExportSalesExcelAsync(EndOfDayReportQuery query, CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Sales, query);
         var data = await GetSalesDataAsync(query, cancellationToken);
-        var rows = data.Rows.Select(r => (IReadOnlyList<object?>)new object?[]
+        var groups = data.Rows.Where(r => string.Equals(r.RowKind, "group", StringComparison.OrdinalIgnoreCase)).ToList();
+        var isProfit = string.Equals(query.Concern, "profit", StringComparison.OrdinalIgnoreCase);
+        var isInvoiceDiscount = string.Equals(query.Concern, "invoiceDiscount", StringComparison.OrdinalIgnoreCase);
+        var isReturns = string.Equals(query.Concern, "returns", StringComparison.OrdinalIgnoreCase);
+        var isStaff = string.Equals(query.Concern, "staff", StringComparison.OrdinalIgnoreCase);
+
+        if (isProfit)
         {
-            r.Code,
-            ToLocal(r.CreatedAtUtc),
-            r.CustomerName ?? "",
-            r.SubtotalAmount,
-            r.DiscountAmount,
-            r.PaidAmount,
+            var profitRows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.TimeLabel,
+                r.GoodsAmount ?? 0m,
+                r.DiscountAmount ?? 0m,
+                r.Revenue,
+                r.TotalCostAmount ?? 0m,
+                r.GrossProfit ?? 0m,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("SalesReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Thời gian", "Tổng tiền hàng", "Giảm giá", "Doanh thu", "Tổng giá vốn", "Lợi nhuận gộp"],
+                profitRows);
+        }
+
+        if (isInvoiceDiscount)
+        {
+            var discountRows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.TimeLabel,
+                r.InvoiceCount ?? 0,
+                r.GoodsAmount ?? 0m,
+                r.DiscountAmount ?? 0m,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("SalesReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Thời gian", "Tổng hóa đơn", "Giá trị hóa đơn", "Giảm giá HĐ"],
+                discountRows);
+        }
+
+        if (isReturns)
+        {
+            var returnRows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.TimeLabel,
+                r.ReturnCount ?? 0,
+                r.ReturnValue,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("SalesReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Thời gian", "SL phiếu trả", "Giá trị trả"],
+                returnRows);
+        }
+
+        if (isStaff)
+        {
+            var staffGroups = groups.Where(r => r.BucketDate is null).ToList();
+            var staffRows = staffGroups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.SellerDisplayName ?? r.TimeLabel,
+                r.Revenue,
+                r.ReturnValue,
+                r.NetRevenue,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("SalesReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Người bán", "Doanh thu", "Giá trị trả", "Doanh thu thuần"],
+                staffRows);
+        }
+
+        var horizontal = IsHorizontal(query.DisplayMode);
+        if (horizontal)
+        {
+            var rows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.TimeLabel,
+                r.InvoiceCount ?? 0,
+                r.GoodsAmount ?? 0m,
+                r.DiscountAmount ?? 0m,
+                r.Revenue,
+                r.ReturnCount ?? 0,
+                r.ReturnValue,
+                r.NetRevenue,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("SalesReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Thời gian", "SL đơn bán", "Tổng tiền hàng", "Giảm giá HĐ", "Doanh thu", "SL đơn trả", "Giá trị trả", "Doanh thu thuần"],
+                rows);
+        }
+
+        var verticalRows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+        {
+            r.TimeLabel,
+            r.Revenue,
+            r.ReturnValue,
+            r.NetRevenue,
         }).ToList();
         return GenericListReportExcelFiller.Fill(
             ReportTemplatePaths.Resolve("SalesReport.xlsx"),
             data.Meta.Title,
             data.Meta,
-            ["Mã HĐ", "Thời gian", "Khách hàng", "Doanh thu", "Giảm giá", "Đã thu"],
-            rows);
+            ["Thời gian", "Doanh thu", "Giá trị trả", "Doanh thu thuần"],
+            verticalRows);
     }
 
     public async Task<ReportDataDto<OrdersReportRowApiDto>> GetOrdersDataAsync(
         EndOfDayReportQuery query,
         CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Orders, query);
         var range = ReportQueryMapper.ResolveRange(query);
         var listQuery = ReportQueryMapper.ToPurchaseOrderListQuery(query, range.FromUtc, range.ToUtc);
         var items = await _purchaseOrders.ListAsync(listQuery, cancellationToken);
@@ -161,6 +271,7 @@ public sealed class ReportsService : IReportsService
 
     public async Task<byte[]> ExportOrdersExcelAsync(EndOfDayReportQuery query, CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Orders, query);
         var data = await GetOrdersDataAsync(query, cancellationToken);
         var rows = data.Rows.Select(r => (IReadOnlyList<object?>)new object?[]
         {
@@ -183,40 +294,35 @@ public sealed class ReportsService : IReportsService
         EndOfDayReportQuery query,
         CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Products, query);
         var range = ReportQueryMapper.ResolveRange(query);
-        var response = await _products.ListAsync(ReportQueryMapper.ToProductQuery(query), cancellationToken);
+        var rows = await _invoices.AggregateProductsBySaleAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
         return new ReportDataDto<ProductsReportRowApiDto>
         {
             Meta = BuildMeta("Báo cáo hàng hóa", range.DateLabel, query.DisplayMode),
-            Rows = response.Items.Select(x => new ProductsReportRowApiDto
-            {
-                Code = x.Code,
-                Name = x.Name,
-                GroupName = x.GroupName,
-                SalePrice = x.SalePrice,
-                Stock = x.Stock,
-                RowStatus = x.RowStatus,
-            }).ToList(),
+            Rows = rows,
         };
     }
 
     public async Task<byte[]> ExportProductsExcelAsync(EndOfDayReportQuery query, CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Products, query);
         var data = await GetProductsDataAsync(query, cancellationToken);
         var rows = data.Rows.Select(r => (IReadOnlyList<object?>)new object?[]
         {
             r.Code,
             r.Name,
-            r.GroupName ?? "",
-            r.SalePrice,
-            r.Stock,
-            r.RowStatus ?? "",
+            r.QtySold,
+            r.QtyReturned,
+            r.Revenue,
+            r.ReturnValue,
+            r.NetRevenue,
         }).ToList();
         return GenericListReportExcelFiller.Fill(
             ReportTemplatePaths.Resolve("ProductsReport.xlsx"),
             data.Meta.Title,
             data.Meta,
-            ["Mã hàng", "Tên hàng", "Nhóm", "Giá bán", "Tồn", "Trạng thái"],
+            ["Mã hàng", "Tên hàng", "SL bán", "SL trả", "Doanh thu", "Giá trị trả", "Doanh thu thuần"],
             rows);
     }
 
@@ -224,79 +330,185 @@ public sealed class ReportsService : IReportsService
         EndOfDayReportQuery query,
         CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Customers, query);
         var range = ReportQueryMapper.ResolveRange(query);
-        var paged = await _customerProfiles.ListPagedAsync(ReportQueryMapper.ToCustomerProfileListQuery(query), cancellationToken);
+        var concern = query.Concern.Trim();
+        IReadOnlyList<CustomersReportRowApiDto> rows;
+        string title;
+        if (string.Equals(concern, "profit", StringComparison.OrdinalIgnoreCase))
+        {
+            rows = await _invoices.AggregateCustomersByProfitAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo lợi nhuận theo khách hàng";
+        }
+        else if (string.Equals(concern, "debt", StringComparison.OrdinalIgnoreCase))
+        {
+            rows = await _invoices.AggregateCustomersByDebtAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo công nợ theo khách hàng";
+        }
+        else if (string.Equals(concern, "goodsByCustomer", StringComparison.OrdinalIgnoreCase))
+        {
+            rows = await _invoices.AggregateCustomersByGoodsAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo hàng bán theo khách";
+        }
+        else
+        {
+            rows = await _invoices.AggregateCustomersBySaleAsync(query, range.FromUtc, range.ToUtc, cancellationToken);
+            title = "Báo cáo bán hàng theo khách hàng";
+        }
+
         return new ReportDataDto<CustomersReportRowApiDto>
         {
-            Meta = BuildMeta("Báo cáo khách hàng", range.DateLabel, query.DisplayMode),
-            Rows = paged.Items.Select(x => new CustomersReportRowApiDto
-            {
-                CustomerCode = x.CustomerCode,
-                CustomerName = x.CustomerName,
-                Phone1 = x.Phone1,
-                CustomerGroup = x.CustomerGroup,
-                CurrentDebt = x.CurrentDebt,
-                TotalSalesNet = x.TotalSalesNet,
-            }).ToList(),
+            Meta = BuildMeta(title, range.DateLabel, query.DisplayMode),
+            Rows = rows,
         };
     }
 
     public async Task<byte[]> ExportCustomersExcelAsync(EndOfDayReportQuery query, CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Customers, query);
         var data = await GetCustomersDataAsync(query, cancellationToken);
-        var rows = data.Rows.Select(r => (IReadOnlyList<object?>)new object?[]
+        var groups = data.Rows
+            .Where(r => string.Equals(r.RowKind, "group", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var isProfit = string.Equals(query.Concern, "profit", StringComparison.OrdinalIgnoreCase);
+        var isDebt = string.Equals(query.Concern, "debt", StringComparison.OrdinalIgnoreCase);
+        var isGoods = string.Equals(query.Concern, "goodsByCustomer", StringComparison.OrdinalIgnoreCase);
+
+        if (isGoods)
+        {
+            var goodsRows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.CustomerCode,
+                r.CustomerName,
+                r.QtySold ?? r.Quantity ?? 0,
+                r.Revenue,
+                r.QtyReturned ?? 0,
+                r.ReturnValue,
+                r.NetRevenue,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("CustomersReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Mã KH", "Khách hàng", "SL mua", "Doanh thu", "SL Trả", "Giá trị trả", "Doanh thu thuần"],
+                goodsRows);
+        }
+
+        if (isDebt)
+        {
+            var debtRows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.CustomerCode,
+                r.CustomerName,
+                r.OpeningDebt ?? 0m,
+                r.DebitAmount ?? 0m,
+                r.CreditAmount ?? 0m,
+                r.ClosingDebt ?? 0m,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("CustomersReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Mã KH", "Khách hàng", "Nợ đầu kỳ", "Ghi nợ", "Ghi có", "Nợ cuối kỳ"],
+                debtRows);
+        }
+
+        if (isProfit)
+        {
+            var profitRows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.CustomerName,
+                r.GoodsAmount ?? 0m,
+                r.DiscountAmount ?? 0m,
+                r.Revenue,
+                r.ReturnValue,
+                r.NetRevenue,
+                r.TotalCostAmount ?? 0m,
+                r.GrossProfit ?? 0m,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("CustomersReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Khách hàng", "Tổng tiền hàng", "Giảm giá HĐ", "Doanh thu", "Giá trị trả", "Doanh thu thuần", "Tổng giá vốn", "Lợi nhuận gộp"],
+                profitRows);
+        }
+
+        var horizontal = IsHorizontal(query.DisplayMode);
+
+        if (horizontal)
+        {
+            var rows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
+            {
+                r.CustomerCode,
+                r.CustomerName,
+                r.InvoiceCount ?? 0,
+                r.GoodsAmount ?? 0m,
+                r.DiscountAmount ?? 0m,
+                r.Revenue,
+                r.ReturnCount ?? 0,
+                r.ReturnValue,
+                r.NetRevenue,
+            }).ToList();
+            return GenericListReportExcelFiller.Fill(
+                ReportTemplatePaths.Resolve("CustomersReport.xlsx"),
+                data.Meta.Title,
+                data.Meta,
+                ["Mã KH", "Khách hàng", "SL đơn bán", "Tổng tiền hàng", "Giảm giá HĐ", "Doanh thu", "SL đơn trả", "Giá trị trả", "Doanh thu thuần"],
+                rows);
+        }
+
+        var verticalRows = groups.Select(r => (IReadOnlyList<object?>)new object?[]
         {
             r.CustomerCode,
             r.CustomerName,
-            r.Phone1,
-            r.CustomerGroup,
-            r.CurrentDebt,
-            r.TotalSalesNet,
+            r.Revenue,
+            r.ReturnValue,
+            r.NetRevenue,
         }).ToList();
         return GenericListReportExcelFiller.Fill(
             ReportTemplatePaths.Resolve("CustomersReport.xlsx"),
             data.Meta.Title,
             data.Meta,
-            ["Mã KH", "Tên KH", "SĐT", "Nhóm", "Nợ hiện tại", "Doanh số thuần"],
-            rows);
+            ["Mã KH", "Khách hàng", "Doanh thu", "Giá trị trả", "Doanh thu thuần"],
+            verticalRows);
     }
 
     public async Task<ReportDataDto<SuppliersReportRowApiDto>> GetSuppliersDataAsync(
         EndOfDayReportQuery query,
         CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Suppliers, query);
         var range = ReportQueryMapper.ResolveRange(query);
-        var items = await _suppliers.ListAsync(ReportQueryMapper.ToSuppliersQuery(query), cancellationToken);
+        var rows = await _goodsReceipts.AggregatePurchaseBySupplierAsync(
+            range.FromUtc,
+            range.ToUtc,
+            query.CustomerSearch,
+            cancellationToken);
         return new ReportDataDto<SuppliersReportRowApiDto>
         {
             Meta = BuildMeta("Báo cáo nhà cung cấp", range.DateLabel, query.DisplayMode),
-            Rows = items.Select(x => new SuppliersReportRowApiDto
-            {
-                Code = x.Code,
-                Name = x.Name,
-                SupplierGroupName = x.SupplierGroupName,
-                CurrentDebt = x.CurrentDebt,
-                TotalPurchase = x.TotalPurchase,
-            }).ToList(),
+            Rows = rows,
         };
     }
 
     public async Task<byte[]> ExportSuppliersExcelAsync(EndOfDayReportQuery query, CancellationToken cancellationToken = default)
     {
+        query = Prepare(ReportConcernCatalog.Suppliers, query);
         var data = await GetSuppliersDataAsync(query, cancellationToken);
         var rows = data.Rows.Select(r => (IReadOnlyList<object?>)new object?[]
         {
             r.Code,
             r.Name,
-            r.SupplierGroupName ?? "",
-            r.CurrentDebt,
-            r.TotalPurchase,
+            r.PurchaseValue,
+            r.ReturnValue,
+            r.NetValue,
         }).ToList();
         return GenericListReportExcelFiller.Fill(
             ReportTemplatePaths.Resolve("SuppliersReport.xlsx"),
             data.Meta.Title,
             data.Meta,
-            ["Mã NCC", "Tên NCC", "Nhóm", "Nợ cần trả", "Tổng mua"],
+            ["Mã NCC", "Tên NCC", "Giá trị nhập", "Giá trị trả", "Giá trị thuần"],
             rows);
     }
 
@@ -454,11 +666,11 @@ public sealed class ReportsService : IReportsService
     private static bool IsHorizontal(string displayMode) =>
         string.Equals(displayMode, "horizontal", StringComparison.OrdinalIgnoreCase);
 
-    private static void ValidateEndOfDayConcern(EndOfDayReportQuery query)
+    private static EndOfDayReportQuery Prepare(string reportId, EndOfDayReportQuery query)
     {
-        var concern = query.Concern.Trim().ToLowerInvariant();
-        if (concern is not ("sales" or "cashflow" or "products" or "summary"))
-            throw new InvalidOperationException("Mối quan tâm báo cáo cuối ngày không hợp lệ.");
+        ReportQueryValidator.ValidateCommon(query);
+        var concern = ReportConcernCatalog.NormalizeConcern(reportId, query.Concern);
+        return query with { Concern = concern };
     }
 
     private static ReportMetaDto BuildMeta(string title, string dateLabel, string displayMode) =>
@@ -469,19 +681,6 @@ public sealed class ReportsService : IReportsService
             BranchLabel = "Chi nhánh trung tâm",
             GeneratedAtLocal = DateTime.Now,
             DisplayMode = displayMode,
-        };
-
-    private static EndOfDayUnifiedRowApiDto MapSalesRow(EndOfDaySalesRowDto row) =>
-        new()
-        {
-            Code = row.Code,
-            OccurredAtUtc = row.CreatedAtUtc,
-            CustomerName = row.CustomerName,
-            SellerDisplayName = row.SellerDisplayName,
-            Quantity = row.Quantity,
-            SubtotalAmount = row.SubtotalAmount,
-            DiscountAmount = row.DiscountAmount,
-            PaidAmount = row.PaidAmount,
         };
 
     private static EndOfDayUnifiedRowApiDto MapCashflowDetailRow(EndOfDayCashflowRowDto row) =>

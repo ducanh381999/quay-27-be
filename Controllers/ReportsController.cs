@@ -143,6 +143,7 @@ public sealed class ReportQueryParams
     public string? ProductSearch { get; set; }
     public string? ProductType { get; set; }
     public Guid? ProductGroupId { get; set; }
+    public string? ViewMode { get; set; }
 
     public EndOfDayReportQuery ToQuery() =>
         new(
@@ -162,5 +163,6 @@ public sealed class ReportQueryParams
             GroupSameProducts,
             ProductSearch,
             ProductType,
-            ProductGroupId);
+            ProductGroupId,
+            string.IsNullOrWhiteSpace(ViewMode) ? "table" : ViewMode.Trim());
 }
